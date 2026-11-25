@@ -15,6 +15,7 @@ REPO="${REPO:-ehive-dev/HiveBus_releases}"
 TAG="${TAG:-}"
 ARCH_REQ="arm64"
 APP_PORT="${HIVEBUS_PORT:-8091}"
+lock_timeout=120
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -41,7 +42,6 @@ done
 
 info(){ printf '\033[1;34m[i]\033[0m %s\n' "$*"; }
 ok(){ printf '\033[1;32m[✓]\033[0m %s\n' "$*"; }
-warn(){ printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 fail(){ printf '\033[1;31m[✗]\033[0m %s\n' "$*" >&2; exit 1; }
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || fail "Bitte als root ausführen (sudo)."
@@ -56,7 +56,7 @@ command -v jq >/dev/null || missing+=(jq)
 if (( ${#missing[@]} )); then
   info "Installiere benötigte Werkzeuge: ${missing[*]}"
   apt-get update
-  apt-get install -y "${missing[@]}"
+  apt-get -o "DPkg::Lock::Timeout=$lock_timeout" install -y "${missing[@]}"
 fi
 
 arch="$(dpkg --print-architecture)"
@@ -88,12 +88,14 @@ curl -fL --retry 3 --retry-delay 1 -o "$deb_file" "$url"
 [[ "$(dpkg-deb -f "$deb_file" Package)" == "$APP_NAME" ]] || fail "Ungültiger Paketname im Release."
 [[ "$(dpkg-deb -f "$deb_file" Architecture)" == "$arch" ]] || fail "Falsche Paketarchitektur im Release."
 
-info "Installiere HiveBus ..."
-if ! dpkg -i "$deb_file"; then
-  warn "Paketabhängigkeiten werden repariert."
-  apt-get -f install -y
-  dpkg -i "$deb_file"
+info "Installiere HiveBus. Bei belegter Paketverwaltung warte ich bis zu ${lock_timeout} Sekunden."
+# _apt needs to traverse this root-owned directory to read the downloaded package.
+chmod 0711 "$tmp_dir"
+install_options=(--reinstall --no-remove --no-install-recommends)
+if [[ -n "$TAG" ]]; then
+  install_options+=(--allow-downgrades)
 fi
+apt-get -o "DPkg::Lock::Timeout=$lock_timeout" install -y "${install_options[@]}" "$deb_file"
 
 systemctl enable --now "$UNIT"
 for _ in {1..30}; do
