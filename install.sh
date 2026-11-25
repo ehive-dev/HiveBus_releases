@@ -128,21 +128,46 @@ info "Lade HiveBus ${release_tag} ..."
 curl -fL --retry 3 --retry-delay 1 -o "$deb_file" "$url"
 [[ "$(dpkg-deb -f "$deb_file" Package)" == "$APP_NAME" ]] || fail "Ungültiger Paketname im Release."
 [[ "$(dpkg-deb -f "$deb_file" Architecture)" == "$arch" ]] || fail "Falsche Paketarchitektur im Release."
+package_version=$(dpkg-deb -f "$deb_file" Version)
+
+package_state() {
+  dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status} ${Version}' "$APP_NAME" 2>/dev/null || :
+}
+
+install_release() {
+  local log_file state
+  local -a result options=(--no-install-recommends)
+  if [[ -n "$TAG" ]]; then options+=(--allow-downgrades); fi
+  state=$(package_state)
+  if [[ $state == "ok installed $package_version" ]]; then
+    log_file=$(mktemp "$tmp_dir/apt-output.XXXXX")
+    if apt_install --reinstall "${options[@]}" "$deb_file" 2>&1 | tee "$log_file"; then
+      return 0
+    else
+      result=("${PIPESTATUS[@]}")
+    fi
+    (( result[1] == 0 )) || return "${result[1]}"
+    # Another updater can unpack HiveBus while APT waits for the frontend lock.
+    (( result[0] == 100 )) && grep -Fq "Internal Error, No file name for $APP_NAME:$arch" "$log_file" || return "${result[0]}"
+    state=$(package_state)
+    [[ $state == "ok unpacked $package_version" || $state == "ok half-configured $package_version" ]] || return "${result[0]}"
+  fi
+  if [[ $state == "ok unpacked $package_version" || $state == "ok half-configured $package_version" ]]; then
+    info "Schließe die offene HiveBus-Konfiguration ab ..."
+  fi
+  apt_install "${options[@]}" "$deb_file"
+}
 
 info "Installiere HiveBus. Bei belegter Paketverwaltung warte ich bis zu ${lock_timeout} Sekunden."
 # _apt needs to traverse this root-owned directory to read the downloaded package.
 chmod 0711 "$tmp_dir"
-install_options=(--reinstall --no-install-recommends)
-if [[ -n "$TAG" ]]; then
-  install_options+=(--allow-downgrades)
-fi
-apt_install "${install_options[@]}" "$deb_file"
+install_release
+[[ $(package_state) == "ok installed $package_version" ]] || fail "HiveBus $package_version wurde nicht vollständig eingerichtet."
 
 systemctl enable --now "$UNIT"
 for _ in {1..30}; do
   if curl -fsS "http://127.0.0.1:${APP_PORT}/healthz" >/dev/null; then
-    installed="$(dpkg-query -W -f='${Version}' "$APP_NAME")"
-    ok "HiveBus ${installed} läuft auf Port ${APP_PORT}."
+    ok "HiveBus ${package_version} läuft auf Port ${APP_PORT}."
     exit 0
   fi
   sleep 1
