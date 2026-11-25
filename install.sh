@@ -50,13 +50,54 @@ command -v dpkg >/dev/null || fail "dpkg wurde nicht gefunden."
 command -v dpkg-deb >/dev/null || fail "dpkg-deb wurde nicht gefunden."
 command -v systemctl >/dev/null || fail "systemd wird benötigt."
 
+export DEBIAN_FRONTEND=noninteractive
+keep_config=(--no-force-confask,confnew,confdef,confmiss --force-confold)
+
+resume_packages() {
+  local pkg state files
+  local -a managed=()
+  for pkg in hivescope iomanager tunnel-manager; do
+    state=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) || continue
+    [[ $state == unpacked || $state == half-configured ]] || continue
+    files=$(dpkg-query --control-show "$pkg" conffiles 2>/dev/null) || continue
+    [[ $files == "/etc/default/$pkg" ]] && managed+=("$pkg")
+  done
+  if (( ${#managed[@]} )); then
+    info "Übernehme die Paketvorgaben für die Dienstkonfiguration von: ${managed[*]}"
+    dpkg --no-triggers --no-force-confdef,confold --force-confask,confnew,confmiss \
+      --configure "${managed[@]}" </dev/null || return $?
+  fi
+  dpkg "${keep_config[@]}" --configure --pending </dev/null
+}
+
+apt_install() {
+  local rc diagnostic
+  local -a apt_command=(apt-get -o "DPkg::Lock::Timeout=$lock_timeout")
+  local option
+  for option in "${keep_config[@]}"; do apt_command+=(-o "Dpkg::Options::=$option"); done
+  apt_command+=(--no-remove install -y)
+  if "${apt_command[@]}" "$@" </dev/null; then return 0; else rc=$?; fi
+
+  # Check APT's own diagnosis under its normal locks, independently of the UI language.
+  diagnostic=$(LC_ALL=C apt-get -o DPkg::Lock::Timeout=0 check 2>&1) || :
+  [[ $diagnostic == *"E: dpkg was interrupted, you must manually run '"* ]] || return "$rc"
+  info "Setze die unterbrochene Paketkonfiguration automatisch fort ..."
+  resume_packages || {
+    rc=$?
+    printf '%s\n' "Die Paketkonfiguration ist fehlgeschlagen. Paketname und Fehler stehen oben im Installationsprotokoll." >&2
+    return "$rc"
+  }
+  info "Paketkonfiguration abgeschlossen. Setze die Installation fort ..."
+  "${apt_command[@]}" "$@" </dev/null
+}
+
 missing=()
 command -v curl >/dev/null || missing+=(curl)
 command -v jq >/dev/null || missing+=(jq)
 if (( ${#missing[@]} )); then
   info "Installiere benötigte Werkzeuge: ${missing[*]}"
   apt-get update
-  apt-get -o "DPkg::Lock::Timeout=$lock_timeout" install -y "${missing[@]}"
+  apt_install "${missing[@]}"
 fi
 
 arch="$(dpkg --print-architecture)"
@@ -91,11 +132,11 @@ curl -fL --retry 3 --retry-delay 1 -o "$deb_file" "$url"
 info "Installiere HiveBus. Bei belegter Paketverwaltung warte ich bis zu ${lock_timeout} Sekunden."
 # _apt needs to traverse this root-owned directory to read the downloaded package.
 chmod 0711 "$tmp_dir"
-install_options=(--reinstall --no-remove --no-install-recommends)
+install_options=(--reinstall --no-install-recommends)
 if [[ -n "$TAG" ]]; then
   install_options+=(--allow-downgrades)
 fi
-apt-get -o "DPkg::Lock::Timeout=$lock_timeout" install -y "${install_options[@]}" "$deb_file"
+apt_install "${install_options[@]}" "$deb_file"
 
 systemctl enable --now "$UNIT"
 for _ in {1..30}; do
